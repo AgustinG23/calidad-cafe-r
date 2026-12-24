@@ -1,0 +1,1227 @@
+---
+title: "¿Qué hace que un café sea bien puntuado?"
+subtitle: "Origen, procesamiento y perfiles sensoriales en las evaluaciones del Coffee Quality Institute"
+author: "Agustin Garcia Ibarburu"
+date: 2026-11-16
+date-format: long
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "ver código"
+    embed-resources: true
+    fig-align: center
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+```{r}
+#| label: paquetes-y-datos
+
+library(tidyverse)
+library(gt)
+library(here)
+library(rpart.plot)
+
+# Datos limpios y resultados generados por los scripts de la carpeta codigo/
+cafe      <- readRDS(here("datos/cafe_perfiles.rds"))
+limpieza  <- readRDS(here("datos/resumen-limpieza.rds"))
+p1        <- readRDS(here("datos/resultados-p1.rds"))
+p2        <- readRDS(here("datos/resultados-p2.rds"))
+
+# Estilo común de las figuras
+theme_set(theme_minimal(base_size = 12))
+color_principal <- "#2a78d6"
+color_secundario <- "#eb6834"
+colores_perfil <- c(
+  "Destacado" = "#2a78d6",
+  "Estándar" = "#1baf7a",
+  "Con defectos en taza" = "#eb6834"
+)
+
+# Función para escribir números con coma decimal en el texto y en las figuras
+num <- function(x, decimales = 1) {
+  format(round(x, decimales), nsmall = decimales, decimal.mark = ",", big.mark = ".")
+}
+
+# Los datos conservan los nombres originales (en inglés). Estas tablas traducen
+# los nombres solo para mostrarlos en figuras y tablas.
+nombres_paises <- c(
+  "Brazil" = "Brasil", "Ethiopia" = "Etiopía", "Kenya" = "Kenia", "Malawi" = "Malaui",
+  "Mexico" = "México", "Peru" = "Perú", "Taiwan" = "Taiwán",
+  "Tanzania, United Republic Of" = "Tanzania", "Thailand" = "Tailandia",
+  "United States (Hawaii)" = "Hawái (EE. UU.)", "Other" = "Otros países"
+)
+nombres_metodos <- c(
+  "Washed / Wet" = "Lavado", "Natural / Dry" = "Natural",
+  "Semi-washed / Semi-pulped" = "Semilavado", "Pulped natural / honey" = "Honey",
+  "Other" = "Otro"
+)
+nombres_variedades <- c("Other" = "Otra")
+nombres_variables <- c(
+  country_of_origin = "país", variety = "variedad", processing_method = "método",
+  altitude_mean_meters = "altitud", moisture = "humedad",
+  category_one_defects = "defectos cat. 1", category_two_defects = "defectos cat. 2",
+  quakers = "quakers"
+)
+
+# Reemplaza cada valor por su traducción (si no está en la tabla, lo deja igual)
+traducir <- function(x, diccionario) {
+  x <- as.character(x)
+  traduccion <- diccionario[x]
+  unname(ifelse(is.na(traduccion), x, traduccion))
+}
+
+# Traduce y parte en renglones las etiquetas de las divisiones de los árboles
+partir_etiquetas <- function(x, labs, digits, varlen, faclen) {
+  labs <- str_replace_all(labs, fixed("Tanzania, United Republic Of"), "Tanzania")
+  map_chr(labs, function(etiqueta) {
+    variable <- str_extract(etiqueta, "^[a-z_]+")
+    condicion <- str_remove(etiqueta, "^[a-z_]+")
+    if (str_detect(condicion, "^ = ")) {
+      niveles <- str_split(str_remove(condicion, "^ = "), ",")[[1]]
+      diccionario <- switch(
+        variable,
+        country_of_origin = nombres_paises,
+        processing_method = nombres_metodos,
+        variety = nombres_variedades,
+        character(0)
+      )
+      condicion <- paste0(" = ", paste(traducir(niveles, diccionario), collapse = ", "))
+    }
+    str_wrap(paste0(nombres_variables[variable], condicion), width = 36)
+  })
+}
+
+# Nombre legible y grupo de cada variable predictora
+etiquetas <- data.frame(
+  variable = c(
+    "country_of_origin", "altitude_mean_meters", "variety",
+    "processing_method", "moisture", "category_one_defects", "category_two_defects", "quakers"
+  ),
+  etiqueta = c(
+    "País", "Altitud", "Variedad",
+    "Método de procesamiento", "Humedad del grano",
+    "Defectos categoría 1", "Defectos categoría 2", "Quakers"
+  ),
+  grupo = c(
+    rep("Origen", 3),
+    rep("Procesamiento y estado del grano", 5)
+  )
+)
+```
+
+## Introducción
+
+En el mercado del café de especialidad, el precio de un lote depende de su calidad en taza y no solo de la cotización internacional del grano. Esa calidad se mide con una cata estandarizada: catadores certificados prueban cinco tazas de cada muestra y califican diez atributos en una escala de hasta 10 puntos siguiendo el protocolo de la Specialty Coffee Association (SCA). La suma de los diez atributos es el **puntaje total**, de 0 a 100, y un café se considera "de especialidad" a partir de los 80 puntos. El Coffee Quality Institute (CQI), una organización sin fines de lucro dedicada a mejorar la calidad del café, publica las evaluaciones que se hacen con este sistema.
+
+El caso de estudio que tomé es el de un importador o tostador que tiene que decidir qué lotes vale la pena pedir y catar, y el de un productor que quiere saber sobre qué puede actuar para mejorar su puntaje. Antes de la cata, lo único que se conoce de un lote es su "ficha": de qué país viene, a qué altitud se cultivó, de qué variedad es, cómo se procesó y en qué estado físico está el grano verde. La pregunta de fondo es **cuánto dice esa ficha sobre lo que después se encuentra en la taza**. La abordo con dos preguntas:
+
+1.  **¿Qué características de origen y procesamiento se asocian a un mayor puntaje?**
+2.  **¿El origen y el procesamiento determinan a qué perfil sensorial pertenece un café?**
+
+Cada pregunta corresponde a un tipo distinto de problema de aprendizaje estadístico, y eso define los métodos que usé:
+
+- **Pregunta 1: regresión.** La variable de respuesta (el puntaje total) es numérica. Ajusté cuatro modelos del módulo 3. La **regresión lineal** es el más explicable: cada coeficiente indica cuántos puntos cambia el puntaje esperado al cambiar una característica y dejar fijas las demás, que es lo que necesita un productor para saber qué pesa más. **CART**, **Random Forest** y **XGBoost** no suponen que las relaciones sean lineales y pueden captar umbrales e interacciones (por ejemplo, que la altitud importe más en unos países que en otros). Random Forest ofrece además una medida de importancia de variables, que responde directamente a "qué características" pesan. Comparé los cuatro modelos sobre datos que no se usaron para entrenarlos. En todos los casos hablo de asociación y no de causa: los datos son observacionales.
+- **Pregunta 2: clasificación.** La variable de respuesta es el perfil sensorial de cada café, una variable categórica con tres clases. Como los datos no traen esos perfiles, primero los construí con **k-medias**, un método no supervisado que agrupa los cafés según cómo fueron calificados en la cata, buscando que los de un mismo grupo se parezcan lo más posible entre sí. Después usé **CART**, porque produce reglas que se pueden leer y aplicar al revisar la ficha de un lote, y **Random Forest**, para verificar si un modelo más flexible clasifica mejor.
+
+## Datos
+
+### Origen de los datos
+
+Los datos provienen de la base de evaluaciones del CQI. Fueron recolectados de las páginas de reseñas del instituto en enero de 2018 por James LeDoux, y se distribuyeron como conjunto de datos del proyecto TidyTuesday (semana del 7 de julio de 2020), de donde tomé el archivo `coffee_ratings.csv`. Cada fila es una muestra de café (un lote) enviada a evaluar. El archivo original tiene `r num(limpieza$filas_original, 0)` cafés y `r limpieza$columnas_original` variables: los puntajes de la cata, datos del origen y del procesamiento, mediciones físicas del grano verde y varios identificadores (finca, productor, empresa, organismo certificador).
+
+### Variables utilizadas
+
+La @tbl-variables presenta las variables con las que trabajé. Conservé los nombres originales del archivo, en inglés.
+
+```{r}
+#| label: tbl-variables
+#| tbl-cap: "Variables utilizadas en el análisis."
+
+variables <- data.frame(
+  grupo = c(
+    "Respuesta (pregunta 1)",
+    rep("Origen (predictoras)", 3),
+    rep("Procesamiento y estado del grano verde (predictoras)", 5),
+    rep("Atributos sensoriales (para construir los perfiles de la pregunta 2)", 9),
+    "Respuesta (pregunta 2)"
+  ),
+  variable = c(
+    "total_cup_points",
+    "country_of_origin", "variety", "altitude_mean_meters",
+    "processing_method", "moisture", "category_one_defects", "category_two_defects", "quakers",
+    "aroma", "flavor", "aftertaste", "acidity", "body", "balance",
+    "uniformity", "clean_cup", "sweetness",
+    "perfil"
+  ),
+  tipo = c(
+    "Numérica (0 a 100)",
+    paste0("Categórica (", nlevels(cafe$country_of_origin), " categorías)"),
+    paste0("Categórica (", nlevels(cafe$variety), " categorías)"),
+    "Numérica (metros)",
+    paste0("Categórica (", nlevels(cafe$processing_method), " categorías)"),
+    "Numérica (proporción)",
+    "Numérica (conteo)", "Numérica (conteo)", "Numérica (conteo)",
+    rep("Numérica (0 a 10)", 9),
+    paste0("Categórica (", nlevels(cafe$perfil), " categorías)")
+  ),
+  descripcion = c(
+    "Puntaje total de la cata: suma de los diez atributos que califica el catador.",
+    "País de origen. Los países con menos de 10 cafés se agrupan en «Other».",
+    "Variedad botánica de la planta (Caturra, Bourbon, Typica, etc.). Las variedades con menos de 10 cafés se agrupan en «Other»; las no informadas, en «Desconocida».",
+    "Altitud media de la finca sobre el nivel del mar.",
+    "Método de procesamiento del grano: lavado (Washed / Wet), natural, secado con la fruta (Natural / Dry), semilavado (Semi-washed / Semi-pulped), honey (Pulped natural / honey), otro (Other) o desconocido.",
+    "Humedad del grano verde (0,11 equivale a 11%).",
+    "Defectos primarios (los más graves) contados en la muestra de grano verde.",
+    "Defectos secundarios (más leves) contados en la muestra de grano verde.",
+    "Granos inmaduros que quedan pálidos al tostarse.",
+    "Fragancia del café molido y aroma al agregarle agua.",
+    "Sabor: impresión combinada de gusto y aroma al probar el café.",
+    "Posgusto: sabor que permanece en la boca después de tragar.",
+    "Acidez: viveza o brillo de la acidez.",
+    "Cuerpo: sensación de peso y textura en la boca.",
+    "Balance: equilibrio entre sabor, posgusto, acidez y cuerpo.",
+    "Uniformidad: consistencia entre las cinco tazas de la muestra (2 puntos por cada taza igual a las demás).",
+    "Taza limpia: ausencia de sabores u olores extraños (2 puntos por cada taza limpia).",
+    "Dulzor: dulzor perceptible (2 puntos por cada taza que lo presenta).",
+    "Perfil sensorial asignado por k-medias a partir de los atributos sensoriales: Destacado, Estándar o Con defectos en taza."
+  )
+)
+
+variables |>
+  gt(groupname_col = "grupo") |>
+  cols_label(
+    variable = "Variable",
+    tipo = "Tipo",
+    descripcion = "Descripción"
+  ) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_row_groups(), cells_column_labels())
+  ) |>
+  tab_style(
+    style = cell_text(font = "monospace", size = px(13)),
+    locations = cells_body(columns = variable)
+  ) |>
+  cols_width(
+    variable ~ px(190),
+    tipo ~ px(190)
+  ) |>
+  tab_options(
+    table.font.size = px(14),
+    data_row.padding = px(5)
+  )
+```
+
+### Cómo se consolidó la versión analizada
+
+Toda la limpieza está en el script `codigo/01_limpieza.R` (puede verse en el [Anexo D](#sec-codigo)). Las decisiones que tomé, y su relación con los métodos, fueron las siguientes:
+
+- **Lectura de los faltantes.** Al leer el archivo traté como dato faltante tanto las celdas vacías como los textos que indican ausencia de dato ("NA", "N/A", "NaN", "?", "unknown").
+- **Sin identificadores.** Eliminé los nombres de propietarios, fincas, molinos, empresas y productores, los números de lote y de la Organización Internacional del Café, y los datos del organismo certificador: identifican el lote, pero no explican su calidad.
+- **Solo café Arábica y sin registros vacíos.** Descarté los `r limpieza$robusta` cafés de especie Robusta, demasiado pocos para sacar conclusiones sobre esa especie, y `r limpieza$puntaje_cero` café que tenía todos sus puntajes en cero. Quedan **`r num(limpieza$filas_final, 0)` cafés**.
+- **País corregido.** El único café sin país había sido evaluado por Almacafé, el socio del CQI en Colombia, por lo que le asigné ese país. Con el mismo criterio pasé a Colombia `r limpieza$pais_almacafe_eeuu` cafés evaluados por Almacafé que figuraban como de Estados Unidos.
+- **Altitud corregida caso a caso.** Verifiqué que las altitudes registradas en pies estuvieran bien convertidas a metros (lo estaban) y corregí `r limpieza$altitud_corregida` valores imposibles revisándolos uno por uno: registros de Guatemala de 190.164 metros a los que les faltaba la coma decimal (1.901,64 m), valores de Nicaragua y Brasil con un cero de más (110.000 y 11.000 m, que pasaron a 1.100 m), registros de Guatemala, Myanmar e Indonesia que estaban en pies, y uno de Colombia cargado como "1800 meters (5900", que quedó en 1.800 m. Los `r limpieza$altitud_imputada` cafés sin altitud (`r num(100 * limpieza$altitud_imputada / limpieza$filas_final, 0)`% del total) recibieron la mediana de altitud de su país. Imputé porque la regresión lineal y Random Forest no admiten faltantes, y usé la mediana por país, y no la general, porque la altitud de cultivo cambia mucho de un país a otro.
+- **Humedad.** En `r limpieza$humedad_imputada` cafés la humedad figura como 0, algo imposible en grano verde, cuya humedad suele estar entre 9% y 13%. La traté como no medida y la reemplacé por la mediana de su país. A un café sin dato de *quakers* le asigné 0, el valor de la gran mayoría.
+- **Categoría «Desconocida».** En lugar de reemplazar los faltantes por la categoría más frecuente, lo que equivaldría a inventar el dato, dejé la variedad no informada (`r limpieza$variedad_desconocida` cafés) como «Desconocida» y el método de procesamiento no informado (`r limpieza$metodo_desconocido` cafés) como «Desconocido». Así no se pierden esos cafés y los modelos tratan la falta de información como lo que es.
+- **Columnas descartadas.** Eliminé las columnas que describen el envío o el trámite de la evaluación y no el café: cantidad y peso de las bolsas, fechas de evaluación y de vencimiento, y el organismo que gestionó la cata. También el año de cosecha, cargado en más de 40 formatos distintos ("2014", "2013/2014", "4T/10", "Mayo a Julio"); la región, texto libre con más de 300 valores; y el color del grano, sin informar en uno de cada cinco cafés.
+- **Categorías poco frecuentes agrupadas.** El archivo tiene `r limpieza$paises_original` países y `r limpieza$variedades_original` variedades, muchos con uno o dos cafés. Agrupé los de menos de 10 cafés en la categoría «Other», y quedan `r nlevels(cafe$country_of_origin) - 1` países más «Other» y `r nlevels(cafe$variety)` categorías de variedad. Lo hice porque la regresión lineal estima un coeficiente por categoría y, con tan pocos casos, esas estimaciones no serían confiables.
+- **Variables categóricas como factores.** Lo requieren `rpart` y `randomForest`. Para la regresión lineal dejé como categoría de referencia la más frecuente de cada variable (México, Caturra y lavado), de modo que los coeficientes se leen como diferencias respecto de ese café "típico". Para XGBoost, que solo acepta matrices numéricas, los factores se convierten en columnas 0/1.
+- **Los atributos sensoriales no se usan como predictores.** El puntaje total es la suma de esos atributos y los perfiles se construyen con ellos: incluirlos haría que los modelos "acertaran" sin decir nada sobre el origen o el procesamiento.
+- **Atributos sensoriales estandarizados para k-medias.** K-medias se basa en distancias, y un atributo con más dispersión pesaría más que el resto. Los llevé a media 0 y desvío 1 para que todos pesen igual.
+- **Entrenamiento y prueba.** Para las dos preguntas separé al azar 80% de los cafés para entrenar (`r num(p1$n_train, 0)`) y 20% para evaluar (`r p1$n_test`), con la misma semilla en ambas.
+
+```{r}
+#| label: resumen-respuesta
+
+puntaje_medio <- mean(cafe$total_cup_points)
+puntaje_desvio <- sd(cafe$total_cup_points)
+porcentaje_especialidad <- 100 * mean(cafe$total_cup_points >= 80)
+```
+
+En los datos ya limpios el puntaje total promedia `r num(puntaje_medio, 1)` puntos, con un desvío estándar de `r num(puntaje_desvio, 1)`, y `r num(porcentaje_especialidad, 0)`% de los cafés alcanza los 80 puntos. Es una muestra de cafés buenos y parecidos entre sí, lo que anticipa que las diferencias a explicar son de pocos puntos.
+
+## Resultados
+
+### Pregunta 1: ¿qué características de origen y procesamiento se asocian a un mayor puntaje? {#sec-p1}
+
+#### Una primera mirada a los datos
+
+Antes de modelar miré las dos características de origen más conocidas: el país y la altitud.
+
+```{r}
+#| label: fig-pais
+#| fig-cap: "Distribución del puntaje total por país de origen. Entre paréntesis, la cantidad de cafés evaluados. Para facilitar la lectura no se muestran los cafés con menos de 72 puntos."
+#| fig-height: 7
+
+cafes_no_mostrados <- sum(cafe$total_cup_points < 72)
+
+# Mediana del puntaje por país (para el texto)
+medianas_pais <- cafe |>
+  group_by(country_of_origin) |>
+  summarize(
+    mediana = median(total_cup_points),
+    bajo_80 = 100 * mean(total_cup_points < 80)
+  )
+
+cafe |>
+  mutate(pais = traducir(country_of_origin, nombres_paises)) |>
+  group_by(pais) |>
+  mutate(pais_n = paste0(pais, " (", n(), ")")) |>
+  ungroup() |>
+  ggplot(aes(x = total_cup_points, y = reorder(pais_n, total_cup_points, FUN = median))) +
+  geom_vline(xintercept = 80, linetype = "dashed", color = "grey35") +
+  geom_boxplot(
+    fill = "#cde2fb",
+    color = "#1c5cab",
+    width = 0.6,
+    outlier.size = 1,
+    outlier.alpha = 0.5
+  ) +
+  annotate(
+    "text",
+    x = 79.7, y = 20,
+    label = "80 puntos: umbral del\ncafé de especialidad",
+    hjust = 1, size = 3.3, color = "grey25", lineheight = 0.95
+  ) +
+  coord_cartesian(xlim = c(72, 91)) +
+  scale_x_continuous(breaks = seq(72, 90, 2)) +
+  labs(
+    title = "Los cafés de África oriental son los mejor puntuados",
+    subtitle = "Puntaje total por país, ordenado por la mediana",
+    x = "Puntaje total de la cata (0 a 100)",
+    y = NULL
+  ) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+```{r}
+#| label: valores-pais
+
+bajo80_mexico    <- medianas_pais |> filter(country_of_origin == "Mexico") |> pull(bajo_80)
+bajo80_nicaragua <- medianas_pais |> filter(country_of_origin == "Nicaragua") |> pull(bajo_80)
+```
+
+La @fig-pais muestra que el país ordena claramente los puntajes. Etiopía, Kenia y Uganda tienen las medianas más altas, y al menos tres de cada cuatro de sus cafés alcanzan los 83 puntos. En el otro extremo, Nicaragua tiene la mediana más baja, y en Nicaragua y México más de uno de cada cuatro cafés queda por debajo del umbral de especialidad (`r num(bajo80_nicaragua, 0)`% y `r num(bajo80_mexico, 0)`%). Entre el país con la mediana más baja y el de la más alta hay `r num(max(medianas_pais$mediana) - min(medianas_pais$mediana), 1)` puntos de diferencia (de `r num(min(medianas_pais$mediana), 1)` a `r num(max(medianas_pais$mediana), 1)`). De todos modos, las cajas se superponen bastante: dentro de cada país hay cafés muy distintos. El gráfico deja fuera `r cafes_no_mostrados` cafés con menos de 72 puntos.
+
+```{r}
+#| label: fig-altitud
+#| fig-cap: "Altitud de cultivo y puntaje total. Solo se incluyen los cafés con altitud informada (no las imputadas) y, como en la figura anterior, no se muestran los de menos de 72 puntos. La línea es el ajuste lineal con su banda de confianza al 95%."
+#| fig-height: 4.6
+
+cafe_altitud <- filter(cafe, altitud_informada)
+correlacion_altitud <- cor(cafe_altitud$altitude_mean_meters, cafe_altitud$total_cup_points)
+
+# Pendiente del ajuste lineal simple, expresada cada 100 metros (para el texto)
+pendiente_simple <- coef(lm(total_cup_points ~ altitude_mean_meters, data = cafe_altitud))["altitude_mean_meters"] * 100
+
+# Altitudes menores a 100 metros que quedaron en los datos (para el texto)
+altitudes_bajas <- sum(cafe_altitud$altitude_mean_meters < 100)
+
+ggplot(cafe_altitud, aes(x = altitude_mean_meters, y = total_cup_points)) +
+  geom_point(color = color_principal, alpha = 0.3, size = 1.6) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    color = "#0b0b0b",
+    fill = "grey60",
+    linewidth = 0.8
+  ) +
+  coord_cartesian(ylim = c(72, 91)) +
+  scale_x_continuous(breaks = seq(0, 2500, 500)) +
+  labs(
+    title = "A mayor altitud, puntajes algo más altos",
+    subtitle = paste0(
+      num(nrow(cafe_altitud), 0), " cafés con altitud informada · correlación = ",
+      num(correlacion_altitud, 2)
+    ),
+    x = "Altitud media de la finca (metros)",
+    y = "Puntaje total de la cata"
+  ) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+La altitud también se asocia con el puntaje (@fig-altitud): la tendencia es creciente, de unos `r num(pendiente_simple, 2)` puntos cada 100 metros, aunque la nube de puntos es ancha y la correlación es baja (`r num(correlacion_altitud, 2)`). Los `r altitudes_bajas` puntos pegados al cero (cafés con menos de 100 metros, la mayoría de Brasil con 1 metro) son casi con seguridad errores de carga que quedaron en los datos; los retomo en las limitaciones. Estas dos miradas no alcanzan para responder la pregunta, porque las características están mezcladas entre sí: los cafés etíopes y kenianos, por ejemplo, se cultivan a gran altitud. Los modelos permiten considerar todas las características a la vez.
+
+#### Comparación de modelos
+
+Entrené los cuatro modelos con las ocho variables de origen y procesamiento de la @tbl-variables. Las decisiones de entrenamiento fueron estas (el detalle de los hiperparámetros está en la @tbl-configuracion):
+
+- En **CART** limité la profundidad a cinco niveles y exigí una mejora mínima por división (`cp = 0.005`) para que el árbol no crezca sin control.
+- En **Random Forest** usé 800 árboles y, en cada división, probé 3 de las 8 variables (`mtry = 3`), alrededor de un tercio, que es el valor habitual para problemas de regresión.
+- En **XGBoost** mantuve la configuración trabajada en clase, que ya incluye varios frenos al sobreajuste: tasa de aprendizaje baja, árboles poco profundos, submuestreo de filas y columnas, y regularización.
+
+```{r}
+#| label: tbl-modelos-p1
+#| tbl-cap: "Desempeño de los modelos de la pregunta 1 en entrenamiento y prueba. RMSE y MAE están en puntos de cata. Se resalta el modelo con menor RMSE en prueba (Random Forest, que supera a la regresión lineal por milésimas)."
+
+p1$metricas |>
+  select(Modelo, Dataset, RMSE, MAE, R2) |>
+  pivot_wider(
+    names_from = Dataset,
+    values_from = c(RMSE, MAE, R2)
+  ) |>
+  gt() |>
+  tab_spanner(label = "RMSE", columns = c(RMSE_Train, RMSE_Test)) |>
+  tab_spanner(label = "MAE", columns = c(MAE_Train, MAE_Test)) |>
+  tab_spanner(label = "R²", columns = c(R2_Train, R2_Test)) |>
+  cols_label(
+    RMSE_Train = "Entrenamiento", RMSE_Test = "Prueba",
+    MAE_Train = "Entrenamiento", MAE_Test = "Prueba",
+    R2_Train = "Entrenamiento", R2_Test = "Prueba"
+  ) |>
+  fmt_number(columns = -Modelo, decimals = 2, dec_mark = ",", sep_mark = ".") |>
+  cols_align(align = "center", columns = -Modelo) |>
+  cols_width(Modelo ~ px(170)) |>
+  tab_style(
+    style = list(cell_fill(color = "#e3eefc"), cell_text(weight = "bold")),
+    locations = cells_body(rows = RMSE_Test == min(RMSE_Test))
+  ) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners())
+  ) |>
+  tab_source_note(
+    paste0(
+      "Referencia: predecir siempre el puntaje promedio de entrenamiento da un RMSE de ",
+      num(p1$referencia$RMSE, 2), " en prueba."
+    )
+  )
+```
+
+```{r}
+#| label: valores-modelos-p1
+
+rmse_rf_test <- p1$metricas |> filter(Modelo == "Random Forest", Dataset == "Test") |> pull(RMSE)
+rmse_lm_test <- p1$metricas |> filter(Modelo == "Regresión lineal", Dataset == "Test") |> pull(RMSE)
+mae_rf_test  <- p1$metricas |> filter(Modelo == "Random Forest", Dataset == "Test") |> pull(MAE)
+mae_lm_test  <- p1$metricas |> filter(Modelo == "Regresión lineal", Dataset == "Test") |> pull(MAE)
+r2_rf_test   <- p1$metricas |> filter(Modelo == "Random Forest", Dataset == "Test") |> pull(R2)
+r2_rf_train  <- p1$metricas |> filter(Modelo == "Random Forest", Dataset == "Train") |> pull(R2)
+r2_lm_test   <- p1$metricas |> filter(Modelo == "Regresión lineal", Dataset == "Test") |> pull(R2)
+r2_lm_train  <- p1$metricas |> filter(Modelo == "Regresión lineal", Dataset == "Train") |> pull(R2)
+r2_xgb_test  <- p1$metricas |> filter(Modelo == "XGBoost", Dataset == "Test") |> pull(R2)
+r2_xgb_train <- p1$metricas |> filter(Modelo == "XGBoost", Dataset == "Train") |> pull(R2)
+r2_cart_test <- p1$metricas |> filter(Modelo == "CART", Dataset == "Test") |> pull(R2)
+rmse_referencia <- p1$referencia$RMSE
+```
+
+La @tbl-modelos-p1 deja tres lecturas. La primera es que **el origen y el procesamiento explican una parte modesta del puntaje**: los mejores modelos explican alrededor de `r num(100 * r2_rf_test, 0)`% de la variabilidad en los datos de prueba, con un error típico (RMSE) de `r num(rmse_rf_test, 1)` puntos, cuando predecir siempre el promedio daría un error de `r num(rmse_referencia, 1)`. La ficha de un lote orienta, pero la mayor parte de lo que pasa en la taza queda sin explicar. La segunda es que **los modelos flexibles no superan a la regresión lineal**: Random Forest y la regresión lineal quedan prácticamente empatados en prueba (RMSE de `r num(rmse_rf_test, 2)` y `r num(rmse_lm_test, 2)`; R² de `r num(r2_rf_test, 2)` y `r num(r2_lm_test, 2)`), con un MAE algo menor para Random Forest (`r num(mae_rf_test, 2)` frente a `r num(mae_lm_test, 2)`), y XGBoost y CART quedan por detrás. Las relaciones, por lo tanto, no son mucho más complejas que una suma de efectos. La tercera es que **todos los modelos rinden peor en prueba que en entrenamiento, pero la caída es mucho mayor en los más flexibles**: en Random Forest el R² baja de `r num(r2_rf_train, 2)` a `r num(r2_rf_test, 2)` y en XGBoost de `r num(r2_xgb_train, 2)` a `r num(r2_xgb_test, 2)`, mientras que en la regresión lineal baja de `r num(r2_lm_train, 2)` a `r num(r2_lm_test, 2)`. Por eso evalué todo en prueba. El árbol CART único es el que peor predice (R² de `r num(r2_cart_test, 2)`); lo muestro en la @fig-arbol-p1 por su valor descriptivo.
+
+Como los dos mejores modelos rinden igual, los usé de forma complementaria: Random Forest para ordenar las variables por importancia y la regresión lineal para ver en qué dirección se asocia cada una.
+
+#### Qué características pesan más
+
+La importancia de variables de Random Forest indica cuánto empeora el error del modelo cuando los valores de una variable se desordenan al azar: cuanto más empeora, más dependía el modelo de esa variable.
+
+```{r}
+#| label: fig-importancia-p1
+#| fig-cap: "Importancia de las variables en el Random Forest de la pregunta 1: aumento porcentual del error cuadrático medio al desordenar cada variable."
+#| fig-height: 4.3
+
+p1$importancia_rf |>
+  left_join(etiquetas, by = "variable") |>
+  ggplot(aes(x = aumento_error, y = reorder(etiqueta, aumento_error), fill = grupo)) +
+  geom_col(width = 0.62) +
+  geom_text(
+    aes(x = pmax(aumento_error, 0), label = num(aumento_error, 1)),
+    hjust = -0.25, size = 3.4, color = "#0b0b0b"
+  ) +
+  scale_fill_manual(
+    values = c("Origen" = color_principal, "Procesamiento y estado del grano" = color_secundario)
+  ) +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.1))) +
+  labs(
+    title = "El país y los defectos del grano son lo que más pesa",
+    subtitle = "Importancia de cada variable para predecir el puntaje total",
+    x = "Aumento del error al desordenar la variable (%)",
+    y = NULL,
+    fill = NULL
+  ) +
+  theme(
+    legend.position = "top",
+    legend.justification = "left",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+En la @fig-importancia-p1, el país y la cantidad de defectos de categoría 2 son las dos variables más importantes, prácticamente empatadas. Les siguen la altitud y, más atrás, la variedad y la humedad del grano. El método de procesamiento tiene un peso menor, y los defectos de categoría 1 y los *quakers* casi no aportan, lo que es razonable porque son muy poco frecuentes: `r num(100 * mean(cafe$category_one_defects == 0), 0)`% de los cafés no tiene ningún defecto de categoría 1 y `r num(100 * mean(cafe$quakers == 0), 0)`% no tiene *quakers*. El resultado es que tanto el origen (país, altitud, variedad) como el estado físico del grano influyen, y que dentro del procesamiento lo que pesa es la calidad del grano más que el método.
+
+#### En qué dirección se asocia cada característica
+
+La importancia dice qué variables pesan, pero no hacia dónde. Para eso usé la regresión lineal, cuyos coeficientes se leen de manera directa. La @tbl-coeficientes muestra las características con una asociación estadísticamente significativa (p-valor menor a 0,05); la tabla completa está en la @tbl-coeficientes-completa.
+
+```{r}
+#| label: tbl-coeficientes
+#| tbl-cap: "Regresión lineal: características con asociación significativa con el puntaje total (p < 0,05). Cada coeficiente es la diferencia esperada de puntaje, en puntos, manteniendo fijas las demás características."
+
+# Función para dar un nombre legible a cada término del modelo
+nombrar_terminos <- function(termino) {
+  case_when(
+    termino == "(Intercept)" ~ "Constante",
+    str_starts(termino, "country_of_origin") ~
+      paste0("País: ", traducir(str_remove(termino, "^country_of_origin"), nombres_paises)),
+    str_starts(termino, "variety") ~
+      paste0("Variedad: ", traducir(str_remove(termino, "^variety"), nombres_variedades)),
+    str_starts(termino, "processing_method") ~
+      paste0("Método: ", traducir(str_remove(termino, "^processing_method"), nombres_metodos)),
+    termino == "altitude_mean_meters" ~ "Altitud (cada 100 metros más)",
+    termino == "moisture" ~ "Humedad (cada punto porcentual más)",
+    termino == "category_one_defects" ~ "Defectos categoría 1 (cada defecto más)",
+    termino == "category_two_defects" ~ "Defectos categoría 2 (cada defecto más)",
+    termino == "quakers" ~ "Quakers (cada grano más)",
+    .default = termino
+  )
+}
+
+# Términos numéricos con coeficientes chicos: se muestran con 3 decimales
+terminos_3_decimales <- c(
+  "altitude_mean_meters", "moisture", "category_one_defects",
+  "category_two_defects", "quakers"
+)
+
+# La altitud se expresa cada 100 metros y la humedad cada punto porcentual (0,01),
+# para que los coeficientes sean legibles
+coeficientes <- p1$coeficientes |>
+  mutate(
+    across(
+      c(estimacion, error_estandar, ic_inferior, ic_superior),
+      ~ case_when(
+        termino == "altitude_mean_meters" ~ .x * 100,
+        termino == "moisture" ~ .x / 100,
+        .default = .x
+      )
+    ),
+    caracteristica = nombrar_terminos(termino),
+    p_texto = if_else(p_valor < 0.001, "< 0,001", num(p_valor, 3))
+  )
+
+coeficientes |>
+  filter(termino != "(Intercept)", p_valor < 0.05) |>
+  arrange(desc(estimacion)) |>
+  select(termino, caracteristica, estimacion, ic_inferior, ic_superior, p_texto) |>
+  gt() |>
+  cols_hide(termino) |>
+  cols_label(
+    caracteristica = "Característica",
+    estimacion = "Coeficiente",
+    ic_inferior = "Inferior",
+    ic_superior = "Superior",
+    p_texto = "p-valor"
+  ) |>
+  tab_spanner(label = "Intervalo de confianza 95%", columns = c(ic_inferior, ic_superior)) |>
+  fmt_number(
+    columns = c(estimacion, ic_inferior, ic_superior),
+    decimals = 2, dec_mark = ",", sep_mark = ".", force_sign = TRUE
+  ) |>
+  # los coeficientes de las variables numéricas se muestran con 3 decimales
+  fmt_number(
+    columns = c(estimacion, ic_inferior, ic_superior),
+    rows = termino %in% terminos_3_decimales,
+    decimals = 3, dec_mark = ",", sep_mark = ".", force_sign = TRUE
+  ) |>
+  cols_align(align = "right", columns = p_texto) |>
+  cols_width(caracteristica ~ px(330)) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners())
+  ) |>
+  tab_style(
+    style = cell_text(color = "#1c5cab", weight = "bold"),
+    locations = cells_body(columns = estimacion, rows = estimacion > 0)
+  ) |>
+  tab_style(
+    style = cell_text(color = "#b8431a", weight = "bold"),
+    locations = cells_body(columns = estimacion, rows = estimacion < 0)
+  ) |>
+  tab_source_note(
+    "Categorías de referencia: país México, variedad Caturra y método lavado."
+  ) |>
+  tab_options(table.font.size = px(14), data_row.padding = px(5))
+```
+
+```{r}
+#| label: valores-coeficientes
+
+coef_de <- function(nombre) {
+  coeficientes |> filter(termino == nombre) |> pull(estimacion)
+}
+
+coef_etiopia     <- coef_de("country_of_originEthiopia")
+coef_uganda      <- coef_de("country_of_originUganda")
+coef_kenia       <- coef_de("country_of_originKenya")
+coef_salvador    <- coef_de("country_of_originEl Salvador")
+coef_colombia    <- coef_de("country_of_originColombia")
+coef_honduras    <- coef_de("country_of_originHonduras")
+coef_nicaragua   <- coef_de("country_of_originNicaragua")
+coef_altitud     <- coef_de("altitude_mean_meters")
+coef_bourbon     <- coef_de("varietyBourbon")
+coef_typica      <- coef_de("varietyTypica")
+coef_natural     <- coef_de("processing_methodNatural / Dry")
+coef_semilavado  <- coef_de("processing_methodSemi-washed / Semi-pulped")
+coef_defectos2   <- coef_de("category_two_defects")
+coef_humedad     <- coef_de("moisture")
+```
+
+Con las demás características fijas, la @tbl-coeficientes indica lo siguiente:
+
+- **País.** Un café de Etiopía obtiene en promedio `r num(coef_etiopia, 1)` puntos más que uno de México; uno de Uganda, `r num(coef_uganda, 1)` más, y uno de Kenia, `r num(coef_kenia, 1)` más. El Salvador y Colombia también quedan por encima (`r num(coef_salvador, 1)` y `r num(coef_colombia, 1)` puntos). Honduras y Nicaragua quedan `r num(abs(coef_honduras), 1)` y `r num(abs(coef_nicaragua), 1)` puntos por debajo de México. Estas diferencias se mantienen aun descontando la altitud, la variedad y el estado del grano.
+- **Altitud.** Cada 100 metros adicionales se asocian con `r num(coef_altitud, 3)` puntos más, es decir, cerca de `r num(coef_altitud * 10, 1)` puntos cada 1.000 metros. El efecto es claro, pero menor que el que surge de mirar solo la altitud en la @fig-altitud (`r num(pendiente_simple, 2)` cada 100 metros), porque parte de aquella tendencia se debe a que los países mejor puntuados cultivan a mayor altitud.
+- **Variedad.** Respecto de Caturra, las variedades Bourbon y Typica se asocian con puntajes `r num(abs(coef_bourbon), 1)` y `r num(abs(coef_typica), 1)` puntos más bajos. Los cafés cuya variedad no está informada también quedan por debajo de Caturra.
+- **Método de procesamiento.** Los cafés naturales y los semilavados puntúan `r num(coef_natural, 1)` y `r num(coef_semilavado, 1)` puntos más que los lavados. Es una diferencia chica (en los semilavados, apenas significativa), coherente con el bajo peso del método en la @fig-importancia-p1.
+- **Estado del grano verde.** Cada defecto de categoría 2 adicional se asocia con `r num(abs(coef_defectos2), 3)` puntos menos y cada punto porcentual de humedad, con `r num(abs(coef_humedad), 3)` puntos menos. Como referencia, la SCA admite hasta cinco defectos de categoría 2 en una muestra de grado especialidad: un lote con 15 defectos tendría, a igualdad del resto, alrededor de `r num(abs(coef_defectos2) * 10, 1)` puntos menos que uno con cinco.
+
+La regresión supone efectos lineales y residuos aproximadamente normales. Los gráficos de diagnóstico (@fig-diagnostico) muestran residuos centrados y sin patrones marcados, pero con una cola de cafés que puntúan mucho peor de lo esperado. Por eso tomo los p-valores como orientativos y me apoyo en que la regresión y Random Forest señalan las mismas variables.
+
+::: callout-note
+## Respuesta a la pregunta 1
+
+Los puntajes más altos se asocian con dos tipos de características. Del lado del **origen**, con cafés de Etiopía, Uganda y Kenia y cultivados a mayor altitud; las variedades Bourbon y Typica puntúan por debajo de Caturra. Del lado del **procesamiento**, con granos con pocos defectos de categoría 2 y menor humedad, que pesan tanto como el país; el método de procesamiento importa poco (natural y semilavado, algo por encima del lavado). En conjunto, estas características explican cerca de una quinta parte de las diferencias de puntaje.
+:::
+
+### Pregunta 2: ¿el origen y el procesamiento determinan a qué perfil sensorial pertenece un café? {#sec-p2}
+
+Respondo esta pregunta en dos pasos. Primero armo los perfiles sensoriales con k-medias, porque los datos no los traen; después pruebo si las características de origen y procesamiento permiten predecir a qué perfil pertenece cada café.
+
+#### Construcción de los perfiles sensoriales
+
+Para armar los perfiles usé k-medias sobre los nueve atributos sensoriales de la @tbl-variables, estandarizados. Dejé fuera el décimo componente del puntaje (`cupper_points`), la valoración global del catador, porque es un juicio general y no una característica de la taza.
+
+```{r}
+#| label: valores-codo
+
+mejora_2 <- p2$codo |> filter(grupos == 2) |> pull(mejora)
+mejora_3 <- p2$codo |> filter(grupos == 3) |> pull(mejora)
+mejora_4 <- p2$codo |> filter(grupos == 4) |> pull(mejora)
+mejora_5 <- p2$codo |> filter(grupos == 5) |> pull(mejora)
+```
+
+K-medias necesita que se le indique la cantidad de grupos. Calculé la solución para 1 a 10 grupos, con 25 puntos de inicio en cada caso, y comparé la variabilidad que queda dentro de los grupos (@fig-codo, en el anexo). Pasar de uno a dos grupos reduce la variabilidad interna en `r num(mejora_2, 0)` puntos porcentuales; el tercer grupo agrega `r num(mejora_3, 0)`, el cuarto `r num(mejora_4, 0)` y, desde el quinto, cada grupo aporta `r num(mejora_5, 0)` o menos. Me quedé con **tres** porque el cuarto grupo no agrega un tipo distinto de café: solo parte en dos el nivel general de calidad (@tbl-k4).
+
+```{r}
+#| label: tbl-perfiles
+#| tbl-cap: "Perfiles sensoriales encontrados con k-medias: cantidad de cafés, puntaje total promedio y promedio de cada atributo (escala de 0 a 10)."
+
+p2$perfiles |>
+  arrange(desc(total_cup_points)) |>
+  mutate(porcentaje = 100 * cantidad / sum(cantidad)) |>
+  select(
+    perfil, cantidad, porcentaje, total_cup_points,
+    aroma, flavor, aftertaste, acidity, body, balance,
+    uniformity, clean_cup, sweetness
+  ) |>
+  gt() |>
+  cols_label(
+    perfil = "Perfil",
+    cantidad = "Cafés",
+    porcentaje = "%",
+    total_cup_points = "Puntaje total",
+    aroma = "Aroma", flavor = "Sabor", aftertaste = "Posgusto",
+    acidity = "Acidez", body = "Cuerpo", balance = "Balance",
+    uniformity = "Uniformidad", clean_cup = "Taza limpia", sweetness = "Dulzor"
+  ) |>
+  tab_spanner(label = "Atributos de sabor", columns = c(aroma, flavor, aftertaste, acidity, body, balance)) |>
+  tab_spanner(label = "Consistencia de la taza", columns = c(uniformity, clean_cup, sweetness)) |>
+  fmt_number(columns = porcentaje, decimals = 0, dec_mark = ",", sep_mark = ".") |>
+  fmt_number(columns = total_cup_points, decimals = 1, dec_mark = ",", sep_mark = ".") |>
+  fmt_number(columns = aroma:sweetness, decimals = 2, dec_mark = ",", sep_mark = ".") |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners(), cells_body(columns = perfil))
+  ) |>
+  tab_style(
+    style = cell_fill(color = "#fde3d8"),
+    locations = cells_body(
+      columns = c(uniformity, clean_cup, sweetness),
+      rows = perfil == "Con defectos en taza"
+    )
+  ) |>
+  tab_options(table.font.size = px(13), data_row.padding = px(6))
+```
+
+```{r}
+#| label: valores-perfiles
+
+n_destacado <- p2$perfiles |> filter(perfil == "Destacado") |> pull(cantidad)
+n_estandar  <- p2$perfiles |> filter(perfil == "Estándar") |> pull(cantidad)
+n_defectos  <- p2$perfiles |> filter(perfil == "Con defectos en taza") |> pull(cantidad)
+pt_destacado <- p2$perfiles |> filter(perfil == "Destacado") |> pull(total_cup_points)
+pt_estandar  <- p2$perfiles |> filter(perfil == "Estándar") |> pull(total_cup_points)
+pt_defectos  <- p2$perfiles |> filter(perfil == "Con defectos en taza") |> pull(total_cup_points)
+bajo80_estandar <- p2$sin_descuentos |> filter(perfil == "Estándar") |> pull(porcentaje_bajo_80)
+```
+
+La @tbl-perfiles describe los tres perfiles, a los que di nombre según lo que los caracteriza (la @fig-perfiles, en el anexo, los muestra en unidades estandarizadas):
+
+- **Destacado** (`r n_destacado` cafés). Supera el promedio en los seis atributos de sabor, con notas cercanas a 7,7, y no pierde puntos en consistencia. Promedia `r num(pt_destacado, 1)` puntos en total.
+- **Estándar** (`r n_estandar` cafés). Tampoco tiene problemas de consistencia, pero sus notas de sabor están unas cuatro décimas por debajo de las del perfil Destacado en cada atributo. Promedia `r num(pt_estandar, 1)` puntos y `r num(bajo80_estandar, 0)`% de sus cafés no llega a los 80.
+- **Con defectos en taza** (`r n_defectos` cafés, `r num(100 * n_defectos / nrow(cafe), 0)`% del total). Es el único grupo cualitativamente distinto: pierde puntos en uniformidad, taza limpia y dulzor, es decir, alguna de sus tazas salió diferente, con sabores extraños o sin dulzor. Todos quedan por debajo de 80 puntos (promedio `r num(pt_defectos, 1)`).
+
+Los tres grupos explican `r num(100 * p2$variabilidad_explicada, 0)`% de la variabilidad de los atributos. Los perfiles no distinguen sabores distintos (por ejemplo, cafés más ácidos frente a cafés con más cuerpo), porque los atributos de sabor suben y bajan juntos: distinguen el nivel general de calidad y la presencia de defectos.
+
+
+#### Los perfiles según el país
+
+```{r}
+#| label: fig-perfil-pais
+#| fig-cap: "Composición de perfiles sensoriales por país de origen. Los países están ordenados por el porcentaje de cafés de perfil Destacado, que se indica dentro de cada barra."
+#| fig-height: 6.6
+
+perfil_por_pais <- p2$perfil_por_pais |>
+  mutate(pais = traducir(country_of_origin, nombres_paises))
+
+# Porcentaje de cafés Destacados por país. Se calcula sumando dentro de cada país
+# para que también aparezcan los países sin ningún café Destacado (0%), como Malaui.
+destacados_pais <- perfil_por_pais |>
+  group_by(pais) |>
+  summarize(porcentaje = sum(porcentaje[perfil == "Destacado"]))
+
+orden_paises <- destacados_pais |>
+  arrange(porcentaje) |>
+  pull(pais)
+
+perfil_por_pais |>
+  mutate(pais = factor(pais, levels = orden_paises)) |>
+  ggplot(aes(x = porcentaje, y = pais, fill = perfil)) +
+  geom_col(
+    position = position_stack(reverse = TRUE),
+    width = 0.72, color = "white", linewidth = 0.5
+  ) +
+  geom_text(
+    data = mutate(destacados_pais, perfil = "Destacado"),
+    aes(x = 1.5, label = paste0(num(porcentaje, 0), "%")),
+    hjust = 0, size = 3.4, color = "white", fontface = "bold"
+  ) +
+  scale_fill_manual(values = colores_perfil) +
+  scale_x_continuous(
+    labels = function(x) paste0(x, "%"),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(
+    title = "El país cambia mucho la probabilidad de un café Destacado",
+    subtitle = "Porcentaje de cafés de cada perfil dentro de cada país",
+    x = "Porcentaje de los cafés del país",
+    y = NULL,
+    fill = NULL
+  ) +
+  theme(
+    legend.position = "top",
+    legend.justification = "left",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+```{r}
+#| label: valores-perfil-pais
+
+# Porcentaje de un perfil dentro de un país (para el texto)
+porcentaje_perfil <- function(pais, nombre_perfil) {
+  valor <- p2$perfil_por_pais |>
+    filter(country_of_origin == pais, perfil == nombre_perfil) |>
+    pull(porcentaje)
+  if (length(valor) == 0) 0 else valor
+}
+
+defectos_hawai    <- porcentaje_perfil("United States (Hawaii)", "Con defectos en taza")
+defectos_honduras <- porcentaje_perfil("Honduras", "Con defectos en taza")
+defectos_mexico   <- porcentaje_perfil("Mexico", "Con defectos en taza")
+```
+
+La @fig-perfil-pais muestra que el origen y el perfil están fuertemente asociados. En Kenia, Uganda y Etiopía prácticamente todos los cafés son de perfil Destacado, mientras que en Honduras y Nicaragua lo es menos de uno de cada cinco, y en Malaui, ninguno de sus 11 cafés. El perfil con defectos en taza, en cambio, aparece en proporciones chicas en muchos países; las más altas se ven en Hawái (`r num(defectos_hawai, 0)`%), Honduras (`r num(defectos_honduras, 0)`%) y México (`r num(defectos_mexico, 0)`%), sin contar Perú, donde ese perfil corresponde a 1 de sus 10 cafés. Para saber si esta asociación alcanza para *determinar* el perfil hay que ponerla a prueba: entrenar un modelo con las características de origen y procesamiento y ver cuántas veces acierta el perfil de cafés que no conoce.
+
+#### Clasificación del perfil
+
+Entrené un árbol CART y un Random Forest con las mismas ocho variables y la misma partición de la pregunta 1. En CART limité el tamaño del árbol (profundidad máxima 5, `cp = 0.01`) para que sus reglas puedan leerse; en Random Forest usé 800 árboles y `mtry = 3`. Evalué con la exactitud (*accuracy*, proporción de aciertos) y, para cada perfil, con la precisión (de los cafés que el modelo asigna a un perfil, cuántos lo son) y el *recall* (de los cafés que pertenecen a un perfil, cuántos detecta).
+
+```{r}
+#| label: tbl-modelos-p2
+#| tbl-cap: "Desempeño de los modelos de clasificación de la pregunta 2 en entrenamiento y prueba."
+
+p2$metricas |>
+  mutate(Dataset = if_else(Dataset == "Train", "Entrenamiento", "Prueba")) |>
+  gt(groupname_col = "Modelo") |>
+  cols_label(
+    Dataset = "",
+    Accuracy = "Exactitud",
+    Precision_Destacado = "Precisión", Recall_Destacado = "Recall",
+    Precision_Estandar = "Precisión", Recall_Estandar = "Recall",
+    Precision_Defectos = "Precisión", Recall_Defectos = "Recall"
+  ) |>
+  tab_spanner(label = "Destacado", columns = c(Precision_Destacado, Recall_Destacado)) |>
+  tab_spanner(label = "Estándar", columns = c(Precision_Estandar, Recall_Estandar)) |>
+  tab_spanner(label = "Con defectos en taza", columns = c(Precision_Defectos, Recall_Defectos)) |>
+  fmt_percent(columns = Accuracy:Recall_Defectos, decimals = 1, dec_mark = ",", sep_mark = ".") |>
+  sub_missing(missing_text = "—") |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners(), cells_row_groups())
+  ) |>
+  tab_style(
+    style = cell_fill(color = "#e3eefc"),
+    locations = cells_body(columns = Accuracy, rows = Dataset == "Prueba")
+  ) |>
+  tab_source_note(
+    paste0(
+      "Referencia: asignar a todos los cafés el perfil más frecuente (",
+      p2$perfil_mas_frecuente, ") acierta ",
+      num(100 * p2$accuracy_referencia, 1), "% en prueba."
+    )
+  ) |>
+  tab_source_note(
+    "«—»: el modelo no asignó ningún café a ese perfil, por lo que la precisión no puede calcularse."
+  ) |>
+  tab_options(table.font.size = px(14))
+```
+
+```{r}
+#| label: valores-modelos-p2
+
+acc_cart_test  <- p2$metricas |> filter(Modelo == "CART", Dataset == "Test") |> pull(Accuracy)
+acc_cart_train <- p2$metricas |> filter(Modelo == "CART", Dataset == "Train") |> pull(Accuracy)
+acc_rf_test    <- p2$metricas |> filter(Modelo == "Random Forest", Dataset == "Test") |> pull(Accuracy)
+acc_rf_train   <- p2$metricas |> filter(Modelo == "Random Forest", Dataset == "Train") |> pull(Accuracy)
+acc_referencia <- p2$accuracy_referencia
+
+defectos_en_prueba <- p2$perfiles_test["Con defectos en taza"]
+defectos_detectados_rf <- p2$confusion_rf |>
+  filter(Prediction == "Con defectos en taza", Reference == "Con defectos en taza") |>
+  pull(Freq)
+oob_defectos <- p2$oob_rf[1, "Con defectos en taza"]
+
+# Defectos físicos de categoría 2 según el café tenga o no defectos en taza
+cat2_con_defectos <- mean(cafe$category_two_defects[cafe$perfil == "Con defectos en taza"])
+cat2_resto <- mean(cafe$category_two_defects[cafe$perfil != "Con defectos en taza"])
+```
+
+Según la @tbl-modelos-p2, en los datos de prueba CART acierta el perfil de `r num(100 * acc_cart_test, 1)`% de los cafés y Random Forest, de `r num(100 * acc_rf_test, 1)`%. Sin ninguna información, asignando siempre el perfil más frecuente, se acertaría `r num(100 * acc_referencia, 1)`%. Conocer el origen y el procesamiento mejora entonces la clasificación en unos `r num(100 * (acc_cart_test - acc_referencia), 0)` puntos porcentuales: es una mejora real, pero deja sin acertar a casi un tercio de los cafés.
+
+Elegí **CART** como modelo final. Tiene la misma exactitud en prueba que Random Forest y una exactitud similar en entrenamiento (`r num(100 * acc_cart_train, 1)`%; que sea algo menor que en prueba se debe al azar de la partición). Random Forest, en cambio, acierta `r num(100 * acc_rf_train, 1)`% en entrenamiento y cae a `r num(100 * acc_rf_test, 1)`% en prueba, señal de sobreajuste. Además, CART permite explicar cada predicción.
+
+```{r}
+#| label: tbl-confusion
+#| tbl-cap: "Matriz de confusión del árbol CART en los datos de prueba. En la diagonal, resaltados, los cafés clasificados correctamente."
+
+p2$confusion_cart |>
+  pivot_wider(names_from = Reference, values_from = Freq) |>
+  mutate(Total = Destacado + `Estándar` + `Con defectos en taza`) |>
+  gt() |>
+  cols_label(Prediction = "Perfil predicho") |>
+  tab_spanner(
+    label = "Perfil real",
+    columns = c(Destacado, `Estándar`, `Con defectos en taza`)
+  ) |>
+  tab_style(
+    style = list(cell_fill(color = "#e3eefc"), cell_text(weight = "bold")),
+    locations = list(
+      cells_body(columns = Destacado, rows = Prediction == "Destacado"),
+      cells_body(columns = `Estándar`, rows = Prediction == "Estándar"),
+      cells_body(columns = `Con defectos en taza`, rows = Prediction == "Con defectos en taza")
+    )
+  ) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners())
+  ) |>
+  tab_options(table.font.size = px(14))
+```
+
+La matriz de confusión (@tbl-confusion) muestra dónde están los errores. El árbol detecta bien los cafés Destacados, pero también asigna ese perfil a una parte importante de los Estándar. Además, **nunca predice el perfil con defectos en taza**: los `r defectos_en_prueba` cafés de ese perfil que hay en prueba quedan asignados a los otros dos. Random Forest tampoco lo resuelve: detecta `r defectos_detectados_rf` de los `r defectos_en_prueba`, y su error *out-of-bag* para ese perfil es de `r num(100 * oob_defectos, 0)`%. Estos cafés tienen en promedio más defectos físicos en el grano verde (`r num(cat2_con_defectos, 1)` defectos de categoría 2, frente a `r num(cat2_resto, 1)` en el resto), pero esa diferencia no alcanza para identificarlos uno por uno: con la ficha del lote, los defectos en la taza no se pueden anticipar.
+
+```{r}
+#| label: fig-arbol-p2
+#| fig-cap: "Árbol de clasificación (CART) del perfil sensorial. Cada nodo muestra el perfil predicho, la proporción de cafés de cada perfil (Destacado, Estándar, Con defectos en taza) y el porcentaje de los cafés de entrenamiento que llega a ese nodo. Si la condición se cumple se avanza hacia la izquierda."
+#| fig-width: 9
+#| fig-height: 5.5
+
+rpart.plot(
+  p2$modelo_cart,
+  type = 2,
+  extra = 104,
+  fallen.leaves = TRUE,
+  box.palette = list("Blues", "Greens", "Oranges"),
+  faclen = 0,
+  varlen = 0,
+  legend.x = NA,
+  split.fun = partir_etiquetas
+)
+```
+
+El árbol de la @fig-arbol-p2 resume las reglas, y solo usa dos variables: el país y la altitud. La primera división separa un grupo de orígenes (China, Colombia, El Salvador, Etiopía, Hawái, Kenia, Perú y Uganda) en el que tres de cada cuatro cafés son de perfil Destacado. Entre los demás, Honduras, Malaui, México, Nicaragua, Tanzania y el grupo de otros países quedan asignados al perfil Estándar, con dos de cada tres cafés en ese grupo. En el grupo intermedio (Brasil, Costa Rica, Guatemala, Indonesia, Taiwán y Tailandia) decide la altitud: por encima de unos 860 metros el árbol predice Destacado, aunque con un margen chico (52% de cafés Destacados), y por debajo, Estándar (72%). La importancia de variables de Random Forest coincide con esta lectura: el país es, por amplio margen, la variable que más aporta, seguido de lejos por la altitud y la humedad (@tbl-importancia-p2).
+
+::: callout-note
+## Respuesta a la pregunta 2
+
+El origen y el procesamiento **influyen, pero no determinan** el perfil. Permiten acertar el perfil de cerca de siete de cada diez cafés, frente a la mitad sin información, y casi toda esa capacidad proviene del país y la altitud. La distinción entre cafés Destacados y Estándar se anticipa en parte; el perfil con defectos en taza, no.
+:::
+
+## Conclusión
+
+**Síntesis de resultados.** Me pregunté cuánto dice la ficha de un lote de café sobre su resultado en la cata. (1) Los puntajes más altos se asocian con el origen (cafés de Etiopía, Uganda y Kenia, mayor altitud y ciertas variedades) y, con un peso similar, con el estado físico del grano (pocos defectos de categoría 2, menor humedad); el método de procesamiento importa poco. Todas estas características juntas explican cerca de `r num(100 * r2_rf_test, 0)`% de las diferencias de puntaje. (2) Los cafés se agrupan en tres perfiles sensoriales, Destacado, Estándar y Con defectos en taza, que se diferencian por el nivel general de los atributos de sabor y por la presencia de defectos. El origen y el procesamiento permiten anticipar el perfil de `r num(100 * acc_cart_test, 0)`% de los cafés, frente a `r num(100 * acc_referencia, 0)`% sin información, y no permiten anticipar los defectos en taza.
+
+**Implicancias para la toma de decisiones.** Para un importador o tostador, la ficha sirve para priorizar qué muestras pedir: el país, la altitud y el conteo de defectos ordenan los lotes de manera razonable. No sirve para reemplazar la cata: un modelo que conoce toda la ficha tiene un error típico de `r num(rmse_rf_test, 1)` puntos, y en un mercado donde superar o no los 80 puntos cambia la categoría comercial de un café, esa diferencia es decisiva. Tampoco protege contra el riesgo más costoso, el de un lote con defectos en taza, que solo se detecta catando. Para un productor, que no puede cambiar su país ni fácilmente su altitud, el resultado más útil es que el estado del grano pesa tanto como el origen: reducir los defectos en la selección y el secado, y controlar la humedad, son las prácticas con asociación más clara con el puntaje.
+
+**Limitaciones.** Los resultados tienen que leerse con varias precauciones.
+
+- *Sobre los datos.* Los cafés no son una muestra al azar de la producción mundial: son lotes que alguien decidió enviar a evaluar, concentrados en pocos países (México, Colombia, Guatemala y Brasil suman `r num(100 * mean(cafe$country_of_origin %in% c("Mexico", "Colombia", "Guatemala", "Brazil")), 0)`%) y evaluados entre 2010 y 2018. Las conclusiones valen para ese conjunto. `r num(100 * limpieza$altitud_imputada / limpieza$filas_final, 0)`% de las altitudes y `r num(100 * limpieza$humedad_imputada / limpieza$filas_final, 0)`% de las humedades fueron imputadas con la mediana del país, lo que reduce la variación real dentro de cada país. Además, quedan `r altitudes_bajas` cafés con altitudes menores a 100 metros (la mayoría de Brasil, con 1 metro) que casi con seguridad son errores de carga y que no corregí; probablemente atenúan algo el efecto estimado de la altitud. Descarté el año de cosecha, la región y el color, que podrían aportar información. Por último, cada café fue calificado por catadores y organismos distintos, que no incluí en el análisis; parte del "efecto país" puede deberse a quién evaluó y no solo al café.
+- *Sobre los métodos.* Las asociaciones no son efectos causales: país, altitud y variedad están mezclados entre sí y con factores que no se observan (clima, suelo, manejo de la finca). La regresión lineal supone efectos aditivos y sus residuos tienen una cola pesada, por lo que sus p-valores son aproximados. La importancia de variables de Random Forest tiende a favorecer a las variables numéricas y a las categóricas con muchos niveles. K-medias obliga a asignar cada café a un grupo aunque la calidad sea un continuo, y es sensible a valores extremos como los del perfil con defectos. En la pregunta 2, ese perfil tiene solo `r defectos_en_prueba` cafés en prueba, por lo que sus métricas son muy inestables. Finalmente, usé una única partición de entrenamiento y prueba e imputé antes de particionar, lo que puede hacer que el desempeño informado sea algo optimista.
+
+## Referencias {.unnumbered}
+
+- Coffee Quality Institute. Base de datos de evaluaciones de café, recolectada por James LeDoux en enero de 2018. <https://github.com/jldbc/coffee-quality-database>
+- R for Data Science Online Learning Community (2020). *TidyTuesday, 2020-07-07: Coffee ratings*. <https://rfordatascience.github.io/tidytuesday/data/2020/2020-07-07/readme.html>
+- Specialty Coffee Association. *Protocols & Best Practices* (protocolos de cata y de clasificación de café verde). <https://sca.coffee/research/protocols-best-practices>
+
+## Anexos {.unnumbered}
+
+### Anexo A. Configuración de los modelos {.unnumbered}
+
+```{r}
+#| label: tbl-configuracion
+#| tbl-cap: "Hiperparámetros utilizados en cada modelo."
+
+configuracion <- data.frame(
+  pregunta = c(
+    rep("Pregunta 1 (regresión)", 4),
+    rep("Pregunta 2 (perfiles y clasificación)", 3)
+  ),
+  modelo = c(
+    "Regresión lineal", "CART", "Random Forest", "XGBoost",
+    "K-medias",
+    "CART", "Random Forest"
+  ),
+  funcion = c(
+    "lm()", "rpart()", "randomForest()", "xgb.train()",
+    "kmeans()",
+    "rpart()", "randomForest()"
+  ),
+  configuracion = c(
+    "Las ocho predictoras, sin interacciones.",
+    "method = \"anova\", maxdepth = 5, minsplit = 20, minbucket = 7, cp = 0.005.",
+    "ntree = 800, mtry = 3 (alrededor de un tercio de las 8 predictoras), nodesize = 5.",
+    "nrounds = 300, eta = 0.05, max_depth = 4, min_child_weight = 3, gamma = 0.1, subsample = 0.8, colsample_bytree = 0.8, lambda = 1, alpha = 0.1.",
+    "centers = 3, nstart = 25, sobre los nueve atributos estandarizados.",
+    "method = \"class\", maxdepth = 5, cp = 0.01.",
+    "ntree = 800, mtry = 3, nodesize = 5."
+  )
+)
+
+configuracion |>
+  gt(groupname_col = "pregunta") |>
+  cols_label(modelo = "Modelo", funcion = "Función de R", configuracion = "Configuración") |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_row_groups())
+  ) |>
+  tab_style(
+    style = cell_text(font = "monospace"),
+    locations = cells_body(columns = funcion)
+  ) |>
+  tab_source_note(
+    "Semilla 2026 en la partición de entrenamiento y prueba (80% / 20%) y en todos los modelos con componente aleatorio."
+  ) |>
+  tab_options(table.font.size = px(14), data_row.padding = px(5))
+```
+
+### Anexo B. Complementos de la pregunta 1 {.unnumbered}
+
+```{r}
+#| label: tbl-coeficientes-completa
+#| tbl-cap: "Regresión lineal de la pregunta 1: todos los coeficientes estimados."
+
+coeficientes |>
+  select(termino, caracteristica, estimacion, error_estandar, ic_inferior, ic_superior, p_texto) |>
+  gt() |>
+  cols_hide(termino) |>
+  cols_label(
+    caracteristica = "Término",
+    estimacion = "Coeficiente",
+    error_estandar = "Error estándar",
+    ic_inferior = "Inferior",
+    ic_superior = "Superior",
+    p_texto = "p-valor"
+  ) |>
+  tab_spanner(label = "Intervalo de confianza 95%", columns = c(ic_inferior, ic_superior)) |>
+  fmt_number(
+    columns = c(estimacion, error_estandar, ic_inferior, ic_superior),
+    decimals = 2, dec_mark = ",", sep_mark = "."
+  ) |>
+  fmt_number(
+    columns = c(estimacion, error_estandar, ic_inferior, ic_superior),
+    rows = termino %in% terminos_3_decimales,
+    decimals = 3, dec_mark = ",", sep_mark = "."
+  ) |>
+  cols_align(align = "right", columns = p_texto) |>
+  cols_width(caracteristica ~ px(300)) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners())
+  ) |>
+  tab_source_note(
+    paste0(
+      "R² ajustado en entrenamiento: ", num(p1$r2_ajustado_lm, 2),
+      ". Categorías de referencia: país México, variedad Caturra y método lavado. ",
+      "La constante es el puntaje esperado de un café de referencia con todas las variables numéricas en cero, por lo que no tiene interpretación directa."
+    )
+  ) |>
+  tab_options(table.font.size = px(13), data_row.padding = px(3))
+```
+
+```{r}
+#| label: fig-diagnostico
+#| fig-cap: "Diagnóstico de la regresión lineal de la pregunta 1."
+#| fig-subcap:
+#|   - "Residuos según el valor ajustado: no se observan patrones marcados."
+#|   - "Gráfico Q-Q: los residuos siguen la normal en el centro, con una cola izquierda pesada."
+#| layout-ncol: 2
+#| fig-width: 5
+#| fig-height: 4.2
+
+ggplot(p1$diagnostico_lm, aes(x = ajustado, y = residuo)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey35") +
+  geom_point(color = color_principal, alpha = 0.35, size = 1.5) +
+  labs(
+    x = "Puntaje ajustado por el modelo",
+    y = "Residuo (puntos)"
+  ) +
+  theme(panel.grid.minor = element_blank())
+
+ggplot(p1$diagnostico_lm, aes(sample = residuo)) +
+  geom_qq(color = color_principal, alpha = 0.35, size = 1.5) +
+  geom_qq_line(color = "#0b0b0b", linewidth = 0.7) +
+  labs(
+    x = "Cuantiles teóricos de la normal",
+    y = "Cuantiles de los residuos"
+  ) +
+  theme(panel.grid.minor = element_blank())
+```
+
+```{r}
+#| label: fig-arbol-p1
+#| fig-cap: "Árbol de regresión (CART) de la pregunta 1. Cada nodo muestra el puntaje total promedio, la cantidad de cafés de entrenamiento y el porcentaje que representan. Si la condición se cumple se avanza hacia la izquierda. La humedad está expresada como proporción (0.11 = 11%)."
+#| fig-width: 13
+#| fig-height: 8.5
+#| column: page
+
+rpart.plot(
+  p1$modelo_cart,
+  type = 2,
+  extra = 101,
+  fallen.leaves = TRUE,
+  box.palette = "Blues",
+  faclen = 0,
+  varlen = 0,
+  split.fun = partir_etiquetas
+)
+```
+
+```{r}
+#| label: fig-observado-predicho
+#| fig-cap: "Puntaje observado y puntaje predicho por Random Forest en los datos de prueba. Si el modelo acertara siempre, los puntos estarían sobre la diagonal."
+#| fig-width: 6
+#| fig-height: 4.6
+
+ggplot(p1$predicciones_test, aes(x = rf, y = real)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey35") +
+  geom_point(color = color_principal, alpha = 0.4, size = 1.8) +
+  scale_x_continuous(breaks = seq(76, 88, 2)) +
+  labs(
+    x = "Puntaje predicho",
+    y = "Puntaje observado"
+  ) +
+  theme(panel.grid.minor = element_blank())
+```
+
+### Anexo C. Complementos de la pregunta 2 {.unnumbered}
+
+```{r}
+#| label: fig-codo
+#| fig-cap: "Variabilidad interna de los grupos según la cantidad de grupos de k-medias, como porcentaje de la variabilidad total."
+#| fig-height: 4.2
+
+ggplot(p2$codo, aes(x = grupos, y = porcentaje_del_total)) +
+  geom_line(color = color_principal, linewidth = 0.8) +
+  geom_point(color = color_principal, size = 2.6) +
+  geom_point(
+    data = filter(p2$codo, grupos == 3),
+    color = color_secundario, size = 4.5
+  ) +
+  annotate(
+    "text",
+    x = 3.25, y = 63.5,
+    label = "3 grupos: solución elegida",
+    hjust = 0, size = 3.5, color = "#0b0b0b"
+  ) +
+  scale_x_continuous(breaks = 1:10) +
+  scale_y_continuous(limits = c(0, 100), labels = function(x) paste0(x, "%")) +
+  labs(
+    title = "La mejora se frena después de los primeros grupos",
+    subtitle = "Variabilidad que queda dentro de los grupos al aumentar su cantidad",
+    x = "Cantidad de grupos",
+    y = "Variabilidad interna (% del total)"
+  ) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+```{r}
+#| label: fig-perfiles
+#| fig-cap: "Perfil promedio de cada grupo en los nueve atributos, en unidades estandarizadas: 0 es el promedio de todos los cafés y cada unidad es un desvío estándar."
+#| fig-height: 4.8
+
+nombres_atributos <- c(
+  "Aroma", "Sabor", "Posgusto", "Acidez", "Cuerpo", "Balance",
+  "Uniformidad", "Taza limpia", "Dulzor"
+)
+
+p2$centros |>
+  mutate(
+    atributo = factor(atributo, levels = p2$vars_sens, labels = nombres_atributos),
+    perfil = factor(perfil, levels = names(colores_perfil))
+  ) |>
+  ggplot(aes(x = atributo, y = valor_estandarizado, color = perfil, group = perfil)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey35") +
+  geom_vline(xintercept = 6.5, color = "grey80") +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.8) +
+  annotate("text", x = 3.5, y = 1.35, label = "Atributos de sabor", size = 3.4, color = "grey25") +
+  annotate("text", x = 8, y = 1.35, label = "Consistencia de la taza", size = 3.4, color = "grey25") +
+  annotate("text", x = 0.6, y = 0.14, label = "promedio general", size = 3, color = "grey25", hjust = 0) +
+  scale_color_manual(values = colores_perfil) +
+  scale_y_continuous(labels = function(x) num(x, 0)) +
+  labs(
+    title = "Dos perfiles difieren en nivel; el tercero, en la consistencia de la taza",
+    subtitle = "Promedio estandarizado de cada atributo por perfil",
+    x = NULL,
+    y = "Desvíos estándar respecto del promedio",
+    color = NULL
+  ) +
+  theme(
+    legend.position = "top",
+    legend.justification = "left",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+```
+
+
+```{r}
+#| label: tbl-k4
+#| tbl-cap: "Solución de k-medias con cuatro grupos, ordenados por puntaje total promedio. Tres grupos corresponden a niveles de calidad sucesivos y el cuarto, a los cafés con defectos en taza."
+
+p2$perfiles_k4 |>
+  mutate(grupo = paste("Grupo", row_number())) |>
+  select(
+    grupo, cantidad, total_cup_points,
+    aroma, flavor, aftertaste, acidity, body, balance,
+    uniformity, clean_cup, sweetness
+  ) |>
+  gt() |>
+  cols_label(
+    grupo = "",
+    cantidad = "Cafés",
+    total_cup_points = "Puntaje total",
+    aroma = "Aroma", flavor = "Sabor", aftertaste = "Posgusto",
+    acidity = "Acidez", body = "Cuerpo", balance = "Balance",
+    uniformity = "Uniformidad", clean_cup = "Taza limpia", sweetness = "Dulzor"
+  ) |>
+  fmt_number(columns = total_cup_points, decimals = 1, dec_mark = ",", sep_mark = ".") |>
+  fmt_number(columns = aroma:sweetness, decimals = 2, dec_mark = ",", sep_mark = ".") |>
+  tab_style(style = cell_text(weight = "bold"), locations = cells_column_labels()) |>
+  tab_options(table.font.size = px(13))
+```
+
+```{r}
+#| label: tbl-importancia-p2
+#| tbl-cap: "Importancia de las variables en el Random Forest de la pregunta 2: caída de la exactitud al desordenar cada variable."
+
+p2$importancia_rf |>
+  left_join(etiquetas, by = "variable") |>
+  select(etiqueta, grupo, caida_accuracy) |>
+  gt() |>
+  cols_label(
+    etiqueta = "Variable",
+    grupo = "Grupo",
+    caida_accuracy = "Caída media de la exactitud"
+  ) |>
+  fmt_number(columns = caida_accuracy, decimals = 1, dec_mark = ",", sep_mark = ".") |>
+  tab_style(style = cell_text(weight = "bold"), locations = cells_column_labels()) |>
+  tab_options(table.font.size = px(14))
+```
+
+```{r}
+#| label: tbl-confusion-rf
+#| tbl-cap: "Matriz de confusión del Random Forest en los datos de prueba."
+
+p2$confusion_rf |>
+  pivot_wider(names_from = Reference, values_from = Freq) |>
+  mutate(Total = Destacado + `Estándar` + `Con defectos en taza`) |>
+  gt() |>
+  cols_label(Prediction = "Perfil predicho") |>
+  tab_spanner(
+    label = "Perfil real",
+    columns = c(Destacado, `Estándar`, `Con defectos en taza`)
+  ) |>
+  tab_style(
+    style = list(cell_fill(color = "#e3eefc"), cell_text(weight = "bold")),
+    locations = list(
+      cells_body(columns = Destacado, rows = Prediction == "Destacado"),
+      cells_body(columns = `Estándar`, rows = Prediction == "Estándar"),
+      cells_body(columns = `Con defectos en taza`, rows = Prediction == "Con defectos en taza")
+    )
+  ) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = list(cells_column_labels(), cells_column_spanners())
+  ) |>
+  tab_options(table.font.size = px(14))
+```
+
+### Anexo D. Código de los análisis {#sec-codigo .unnumbered}
+
+Los modelos se entrenan en los scripts de la carpeta `codigo/`, que guardan sus resultados en la carpeta `datos/`; este reporte solo lee esos resultados y los presenta. A continuación se incluye el código de cada script, que debe ejecutarse en este orden.
+
+**1. Limpieza de datos** (`codigo/01_limpieza.R`)
+
+```{r}
+#| label: codigo-limpieza
+#| eval: false
+#| file: ../codigo/01_limpieza.R
+```
+
+**2. Pregunta 1** (`codigo/02_pregunta1.R`)
+
+```{r}
+#| label: codigo-p1
+#| eval: false
+#| file: ../codigo/02_pregunta1.R
+```
+
+**3. Pregunta 2** (`codigo/03_pregunta2.R`)
+
+```{r}
+#| label: codigo-p2
+#| eval: false
+#| file: ../codigo/03_pregunta2.R
+```
